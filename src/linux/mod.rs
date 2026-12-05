@@ -20,6 +20,19 @@ fn not_yet() -> String {
     tr!("todavía no disponible en Linux", "not available on Linux yet").to_owned()
 }
 
+/// Whether the current desktop session is X11 (no Wayland compositor).
+fn is_x11() -> bool {
+    if let Ok(session) = std::env::var("XDG_SESSION_TYPE") {
+        if session.eq_ignore_ascii_case("x11") {
+            return true;
+        }
+        if session.eq_ignore_ascii_case("wayland") {
+            return false;
+        }
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some()
+}
+
 /// Runs `work` on a thread of its own and waits for it `wait` at most; `None` if it takes longer
 /// (it goes on, and its answer is dropped). For portal calls made from the window: they have no
 /// time limit, and the portal may be asking the user something.

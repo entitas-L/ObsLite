@@ -27,8 +27,14 @@ type Size = (u32, u32);
 const NO_GPU_FRAMES: Duration = Duration::from_secs(3);
 
 /// The portal lets the user choose the screen or window, so there is a single source.
+/// On X11 sessions, captures the X11 root display directly via `ximagesrc`.
 pub fn list_sources() -> Vec<Source> {
-    vec![Source { id: SourceId::Portal, label: tr!("Pantalla o ventana", "Screen or window").to_owned() }]
+    let label = if super::is_x11() {
+        tr!("Pantalla (X11)", "Screen (X11)").to_owned()
+    } else {
+        tr!("Pantalla o ventana", "Screen or window").to_owned()
+    };
+    vec![Source { id: SourceId::Portal, label }]
 }
 
 /// Capturing one application's audio is not available on Linux.
@@ -364,6 +370,9 @@ impl Drop for Session {
 /// session is started, from the remembered choice so without the dialog, and capture goes on.
 fn run(opts: SessionOptions, shared: &Arc<Shared>, stop: &AtomicBool, asking: &AtomicBool) -> Result<(), String> {
     let handler = Arc::new(Mutex::new(Handler::new(shared.clone(), opts.record, opts.fps, opts.preview_fps)));
+    if super::is_x11() {
+        return stream_x11(opts.cursor, &handler, stop);
+    }
     loop {
         // Set before looking at `stop`, which `halt` sets before looking at this: either this
         // sees the stop, or `halt` sees the portal is being asked and does not wait for it.
@@ -428,6 +437,21 @@ fn stream(cast: &portal::Cast, handler: &Arc<Mutex<Handler>>, stop: &AtomicBool)
     }
 }
 
+/// Captures the X11 display directly via GStreamer's `ximagesrc` (for X11 desktops without a
+/// ScreenCast portal such as LXQt or Openbox).
+fn stream_x11(cursor: bool, handler: &Arc<Mutex<Handler>>, stop: &AtomicBool) -> Result<(), String> {
+    let fps = handler.lock().unwrap().fps.max(1);
+    let show_pointer = if cursor { "true" } else { "false" };
+    let pipeline = gst::parse::launch(&format!(
+        "ximagesrc use-damage=false show-pointer={show_pointer} ! video/x-raw,framerate={fps}/1 \
+         ! videoconvert ! video/x-raw,format=BGRx ! appsink name=sink max-buffers=2 drop=true sync=false",
+    ))
+    .map_err(|e| e.to_string())?
+    .downcast::<gst::Pipeline>()
+    .map_err(|_| "not a pipeline".to_owned())?;
+    run_pipeline(&pipeline, handler, stop, false)
+}
+
 /// `stream`, taking frames as `how` says.
 fn stream_as(cast: &portal::Cast, handler: &Arc<Mutex<Handler>>, stop: &AtomicBool, how: Frames) -> Result<(), String> {
     // A desktop may send frames at the display's refresh rate (144 Hz here, on COSMIC) even for
@@ -448,6 +472,11 @@ fn stream_as(cast: &portal::Cast, handler: &Arc<Mutex<Handler>>, stop: &AtomicBo
     .map_err(|e| e.to_string())?
     .downcast::<gst::Pipeline>()
     .map_err(|_| "not a pipeline".to_owned())?;
+    run_pipeline(&pipeline, handler, stop, on_gpu)
+}
+
+/// Attaches the frame callback to `pipeline`'s `sink`, runs it until stopped, and tears it down.
+fn run_pipeline(pipeline: &gst::Pipeline, handler: &Arc<Mutex<Handler>>, stop: &AtomicBool, on_gpu: bool) -> Result<(), String> {
     let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
     {
         let mut handler = handler.lock().unwrap();
@@ -477,7 +506,7 @@ fn stream_as(cast: &portal::Cast, handler: &Arc<Mutex<Handler>>, stop: &AtomicBo
             })
             .build(),
     );
-    let result = watch(&pipeline, handler, stop, on_gpu);
+    let result = watch(pipeline, handler, stop, on_gpu);
     let _ = pipeline.set_state(gst::State::Null);
     handler.lock().unwrap().scaler = None;
     result

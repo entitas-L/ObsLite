@@ -14,6 +14,10 @@ use gstreamer_video::prelude::*;
 use crate::camera::{CameraDevice, CameraFrame, CameraShared};
 use crate::i18n::tr;
 
+/// Prefix for direct V4L2 device ids (e.g. `v4l2:/dev/video0`), used on X11 or when the Camera
+/// portal is unavailable.
+const V4L2_PREFIX: &str = "v4l2:";
+
 /// Set once the user has let obs-lite use the cameras in this run.
 static GRANTED: AtomicBool = AtomicBool::new(false);
 
@@ -82,17 +86,50 @@ pub fn list_devices() -> Vec<CameraDevice> {
     super::within(std::time::Duration::from_secs(2), list_now).unwrap_or_default()
 }
 
+/// Cameras exposed directly via V4L2 (`/dev/video*`), for X11 desktops or systems without a
+/// working Camera portal.
+fn v4l2_devices() -> Vec<CameraDevice> {
+    let mut cameras: Vec<CameraDevice> = Vec::new();
+    if let Some(provider) = gst::DeviceProviderFactory::by_name("v4l2deviceprovider")
+        && provider.start().is_ok()
+    {
+        for device in provider.devices().iter().filter(|d| d.has_classes("Video/Source")) {
+            let path = device.properties().and_then(|p| {
+                p.get::<String>("device.path")
+                    .ok()
+                    .or_else(|| p.get::<String>("api.v4l2.path").ok())
+            });
+            let Some(path) = path else { continue };
+            let id = format!("{V4L2_PREFIX}{path}");
+            if !cameras.iter().any(|c| c.id == id) {
+                cameras.push(CameraDevice { id, name: device.display_name().to_string() });
+            }
+        }
+        provider.stop();
+    }
+    if cameras.is_empty() && std::path::Path::new("/dev/video0").exists() {
+        cameras.push(CameraDevice {
+            id: format!("{V4L2_PREFIX}/dev/video0"),
+            name: tr!("Cámara", "Camera").to_owned(),
+        });
+    }
+    cameras
+}
+
 fn list_now() -> Vec<CameraDevice> {
     if gst::init().is_err() {
         return Vec::new();
     }
+    if super::is_x11() {
+        return v4l2_devices();
+    }
     if !GRANTED.load(Ordering::Relaxed) {
         let default = CameraDevice { id: String::new(), name: tr!("Cámara", "Camera").to_owned() };
-        return if present() { vec![default] } else { Vec::new() };
+        return if present() { vec![default] } else { v4l2_devices() };
     }
     match open() {
         Ok(Some(fd)) => devices_on(&fd),
-        _ => Vec::new(),
+        _ => v4l2_devices(),
     }
 }
 
@@ -103,6 +140,16 @@ pub const OPENING_ASKS_USER: bool = true;
 /// picture to `shared`.
 pub fn capture(device: &str, shared: &CameraShared, repaint: Option<&eframe::egui::Context>) -> Result<(), String> {
     gst::init().map_err(|e| e.to_string())?;
+    if let Some(path) = device.strip_prefix(V4L2_PREFIX) {
+        return capture_v4l2(path, shared, repaint);
+    }
+    if device.is_empty() && super::is_x11() {
+        let path = v4l2_devices()
+            .into_iter()
+            .find_map(|d| d.id.strip_prefix(V4L2_PREFIX).map(str::to_owned))
+            .ok_or_else(|| tr!("cámara no encontrada", "camera not found").to_owned())?;
+        return capture_v4l2(&path, shared, repaint);
+    }
     let fd = open()?.ok_or_else(|| tr!("cámara no encontrada", "camera not found").to_owned())?;
     shared.set_opened();
     // Removed while the user was being asked: nothing to start.
@@ -122,8 +169,31 @@ pub fn capture(device: &str, shared: &CameraShared, repaint: Option<&eframe::egu
         }
         end_on_disconnect(&src);
     }
+    run_camera_pipeline(&pipeline, shared, repaint)
+}
+
+/// Captures directly from a V4L2 device path (e.g. `/dev/video0`).
+fn capture_v4l2(path: &str, shared: &CameraShared, repaint: Option<&eframe::egui::Context>) -> Result<(), String> {
+    shared.set_opened();
+    if shared.stopped() {
+        return Ok(());
+    }
+    let pipeline = gst::parse::launch(
+        "v4l2src name=src ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1 drop=true sync=false",
+    )
+    .map_err(|e| e.to_string())?
+    .downcast::<gst::Pipeline>()
+    .map_err(|_| "not a pipeline".to_owned())?;
+    if let Some(src) = pipeline.by_name("src") {
+        src.set_property("device", path);
+    }
+    run_camera_pipeline(&pipeline, shared, repaint)
+}
+
+/// Plays a camera pipeline and delivers BGRA frames to `shared` until stopped.
+fn run_camera_pipeline(pipeline: &gst::Pipeline, shared: &CameraShared, repaint: Option<&eframe::egui::Context>) -> Result<(), String> {
     let sink = pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sink")?;
-    super::encoder::play(&pipeline)?;
+    super::encoder::play(pipeline)?;
     let bus = pipeline.bus().ok_or("no bus")?;
     let mut result = Ok(());
     while !shared.stopped() {
