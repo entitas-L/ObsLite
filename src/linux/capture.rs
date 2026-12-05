@@ -30,7 +30,7 @@ const NO_GPU_FRAMES: Duration = Duration::from_secs(3);
 /// On X11 sessions, captures the X11 root display directly via `ximagesrc`.
 pub fn list_sources() -> Vec<Source> {
     let label = if super::is_x11() {
-        tr!("Pantalla (X11)", "Screen (X11)").to_owned()
+        "Screen (X11)".to_owned()
     } else {
         tr!("Pantalla o ventana", "Screen or window").to_owned()
     };
